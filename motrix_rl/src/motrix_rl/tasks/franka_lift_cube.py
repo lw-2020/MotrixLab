@@ -72,7 +72,7 @@ class skrl:
             agent.rewards_shaper_scale = 0.01
 
             # Configure training parameters
-            trainer.timesteps = 100000
+            trainer.timesteps = 150000
 
 
 class rslrl:

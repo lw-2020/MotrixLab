@@ -58,7 +58,7 @@ class AcrobotSkrlPpo(SkrlCfg):
         agent.kl_threshold = 0.03
 
         # Configure training parameters
-        runner.trainer.timesteps = 29000
+        runner.trainer.timesteps = 50000
 
 
 # -- docs-tag-end: acrobot-train-cfg --
@@ -102,7 +102,7 @@ class AcrobotSkrlPpoTorch(SkrlCfg):
         agent.kl_threshold = 0.03
 
         # Configure training parameters
-        runner.trainer.timesteps = 29000
+        runner.trainer.timesteps = 50000
 
 
 @rlcfg("acrobot")

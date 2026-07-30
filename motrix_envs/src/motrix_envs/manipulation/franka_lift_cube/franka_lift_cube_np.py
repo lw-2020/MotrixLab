@@ -151,11 +151,22 @@ class FrankaLiftCubeEnv(NpEnv):
         data.set_dof_pos(scene_dof_pos, self._model)
         self._model.forward_kinematic(data)
 
+        commands = self._generated_commands(num_reset)
+        cube_pos = self._cube.get_pose(data)[:, :3]
+        command_cube_max_length = np.maximum(
+            np.linalg.norm(cube_pos - commands, axis=-1),
+            np.finfo(np.float32).eps,
+        )
+
         info = {
             "current_actions": np.zeros((num_reset, self._action_dim), dtype=np.float32),
             "last_actions": np.zeros((num_reset, self._action_dim), dtype=np.float32),
-            "commands": self._generated_commands(num_reset),  #
+            "commands": commands,
+            "command_cube_max_length": command_cube_max_length.astype(np.float32),
+            "initial_cube_height": cube_pos[:, 2].astype(np.float32),
             "current_gripper_action": np.zeros(num_reset, dtype=np.float32),  # 1D
+            "Reward": {},
+            "metrics": {},
         }
 
         # Check for nan
@@ -206,61 +217,70 @@ class FrankaLiftCubeEnv(NpEnv):
         std = 0.1
         reach_reward = 1 - np.tanh(hand_cube_distance / std)
 
-        # lift reward
-        lift_height = cube_pos[:, 2]  # Cube center of mass height - initial center of mass height 0.02 = lift height
-        minimal_height = 0.04  # 4cm height limit
+        # Lift height is relative to the reset pose. The previous absolute-height
+        # check classified a cube resting at z=0.05 m as already lifted.
+        lift_height = cube_pos[:, 2] - state.info["initial_cube_height"]
+        minimal_height = 0.04
         lifted = lift_height > minimal_height
 
-        # object_command_tracking reward
+        # Target-position rewards
         object_command_dist = np.linalg.norm(cube_pos - state.info["commands"], axis=-1)
-
-        def shifted_sigmoid_reward(d, k=8, center=0.3):
-            # Sigmoid(-k * (d - center))
-            # The larger d is, the more positive (d-center) is, the more negative -k*(...) is, Sigmoid closer to 0
-            # The smaller d is, the more negative (d-center) is, the more positive -k*(...) is, Sigmoid closer to 1
-            x = -k * (d - center)
-            return 1 / (1 + np.exp(-x))
-
-        object_command_tracking_reward = (
-            shifted_sigmoid_reward(object_command_dist) * (lift_height > 0.04) * (hand_cube_distance < 0.02)
-        )
-
-        object_command_tracking_fine_graind_reward = (
-            (1 - np.tanh(object_command_dist / 0.4)) * (lift_height > 0.04) * (hand_cube_distance < 0.02)
-        )
-
-        object_command_tracking_close_reward = (
-            (1 - np.tanh(object_command_dist / 0.05)) * (object_command_dist < 0.2) * (hand_cube_distance < 0.02)
+        grasped = hand_cube_distance < 0.02
+        command_remaining_ratio = object_command_dist / state.info["command_cube_max_length"]
+        command_progress_reward = (1 - np.tanh(command_remaining_ratio / 0.4)) * lifted
+        command_tracking_reward = (1 - np.tanh(object_command_dist / 0.3)) * lifted * grasped
+        command_reaching_reward = (
+            (1 - np.tanh(object_command_dist / 0.05)) * (object_command_dist < 0.2) * grasped
         )
 
         # action_diff_sq: Sum of squares of action changes
         action_diff_sq = np.sum(np.square(state.info["current_actions"] - state.info["last_actions"]), axis=-1)
         # joint_vel_sq: Sum of squares of joint velocities
         joint_vel_sq = np.sum(np.square(self.get_dof_vel(state.data)[:, : self._num_dof_vel]), axis=1)
-
-        ## action penalty rate
-        reach_weight = 1.5  # Cannot be too small
-        cmd_tracking_weight = 10.0
-        cmd_tracking_fine_graind_weight = 20.0  # Should be larger, need strong pull to target area
-        object_command_tracking_close_reward_weight = 10.0
-
-        if self.count < 20000:
-            action_penalty_rate = 1e-4
-            joint_vel_penalty_rate = 1e-4
-        else:
-            action_penalty_rate = 1e-1
-            joint_vel_penalty_rate = 1e-1
-
-        reward = (
-            reach_weight * reach_reward
-            + 30 * lifted * (hand_cube_distance < 0.05)
-            + (cmd_tracking_weight * object_command_tracking_reward) ** 2
-            + (cmd_tracking_fine_graind_weight * object_command_tracking_fine_graind_reward) ** 2
-            + (object_command_tracking_close_reward_weight * object_command_tracking_close_reward) ** 2
-            + 200 * object_command_tracking_close_reward
-            + -action_penalty_rate * action_diff_sq
-            + -joint_vel_penalty_rate * joint_vel_sq
+        joint_dof_sq = np.sum(
+            np.square(self.get_dof_pos(state.data)[:, : self._num_dof_pos] - self.default_joint_pos),
+            axis=1,
         )
+        target_reached = object_command_dist < 0.04
+        end_still_reward = (1 - np.tanh(joint_vel_sq / 0.4)) * target_reached * grasped
+
+        # Reward weights from the week-5 progress-based shaping design.
+        reach_weight = 1.0
+        lifted_weight = 10.0
+        command_progress_weight = 100.0
+        command_tracking_weight = 20.0
+        command_reaching_weight = 220.0
+        end_still_weight = 50.0
+        joint_dof_penalty_weight = 1e-2
+
+        if self.count < 10000:
+            action_penalty_weight = 1e-4
+            joint_vel_penalty_weight = 1e-4
+        else:
+            action_penalty_weight = 1e-1
+            joint_vel_penalty_weight = 1e-1
+
+        reward_terms = {
+            "reach": reach_weight * reach_reward,
+            "lifted": lifted_weight * lifted * (hand_cube_distance < 0.05),
+            "command_progress": command_progress_weight * command_progress_reward,
+            "command_tracking": command_tracking_weight * command_tracking_reward,
+            "command_reaching": command_reaching_weight * command_reaching_reward,
+            "end_still": end_still_weight * end_still_reward,
+            "action_penalty": -action_penalty_weight * action_diff_sq,
+            "joint_velocity_penalty": -joint_vel_penalty_weight * joint_vel_sq,
+            "joint_position_penalty": -joint_dof_penalty_weight * joint_dof_sq,
+        }
+        reward = np.sum(np.stack(list(reward_terms.values()), axis=0), axis=0).astype(np.float32)
+
+        state.info["Reward"] = {**reward_terms, "total": reward}
+        state.info["metrics"] = {
+            "hand_cube_distance_m": hand_cube_distance,
+            "cube_target_distance_m": object_command_dist,
+            "cube_lift_height_m": lift_height,
+            "lifted_fraction": lifted.astype(np.float32),
+            "target_success_fraction": (target_reached & grasped & lifted).astype(np.float32),
+        }
 
         return reward
 

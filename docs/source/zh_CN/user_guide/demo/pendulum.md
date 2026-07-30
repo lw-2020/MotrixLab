@@ -42,9 +42,15 @@
 
 ## 奖励设计
 
--   倒立奖励：鼓励角度围绕 π（倒立）
--   能量 shaping：能量接近倒立位置
--   惩罚：`角速度^2`、`ctrl^2`、`(ctrl - prev_ctrl)^2`，抑制震荡与过猛动作
+-   坐标约定：`theta = 0` 为倒立，`theta = +/-pi` 为自然下垂
+-   倒立奖励：使用 `3 * ((1 + cos(theta)) / 2)^4` 提高顶点附近的角度区分度
+-   总能量塑形：当前阶段 K2 使用 `0.5 * omega^2 + 1 + cos(theta)`，并使其接近目标值 `2`
+-   能量容差：阶段 K2 使用 `linear`，使顶点附近的能量奖励损失由 `O(theta^4)` 恢复为 `O(theta^2)`
+-   能量奖励权重：当前实验使用 `2.0 * energy_reward`
+-   速度惩罚：在全角度范围施加 `0.2 * omega^2`
+-   控制惩罚：`ctrl^2` 和 `(ctrl - prev_ctrl)^2`，抑制过猛动作和控制抖动
+
+当前模型由 `I / (2*m*g*l)` 得到的物理归一化动能系数约为 `0.02559`；阶段 K2 使用的 `0.5` 是经验奖励塑形系数，不应解释为物理归一化值。阶段 I 用 upright 四次方解决角度项过平；阶段 K2 再将能量 tolerance 从 Gaussian 改为 linear。Gaussian 在目标中心斜率为零，与顶点附近 `E-E*=O(theta^2)` 复合后产生 `O(theta^4)` 奖励损失；linear tolerance 则保持 `O(theta^2)`。在 seed 42、64 环境和 5000 步训练中，阶段 K2 从第 1000 步到最终检查点连续九次达到 100% 成功率；最终 P95 角度为 1.26°，平均捕获时间为 2.58 秒。当前结果仍需多随机种子验证。
 
 ---
 
@@ -71,13 +77,13 @@ uv run scripts/view.py --env pendulum
 
 ```bash
 # 默认参数训练
-uv run scripts/train.py --env pendulum
+uv run scripts/train.py --env pendulum --train-backend torch
 
 # 自定义并行环境数
-uv run scripts/train.py --env pendulum --num-envs 1024
+uv run scripts/train.py --env pendulum --train-backend torch --num-envs 1024
 
 # 开启训练时渲染
-uv run scripts/train.py --env pendulum --render
+uv run scripts/train.py --env pendulum --train-backend torch --render
 ```
 
 ### 3. 查看训练进度

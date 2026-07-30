@@ -40,9 +40,15 @@ Order: `cos(theta), sin(theta), angular velocity`.
 
 ## Reward Function Design
 
--   Upright reward: encourages angle near π (inverted)
--   Energy shaping: target energy near inverted position
--   Penalties: `ang_vel^2`, `ctrl^2`, `(ctrl - prev_ctrl)^2` to reduce oscillation and aggressive actuation
+-   Coordinate convention: `theta = 0` is upright and `theta = +/-pi` is hanging down
+-   Upright reward: use `3 * ((1 + cos(theta)) / 2)^4` to sharpen angular discrimination near the top
+-   Total-energy shaping: Stage K2 currently uses `0.5 * omega^2 + 1 + cos(theta)` and targets the value `2`
+-   Energy tolerance: Stage K2 uses `linear`, changing the near-upright energy-reward loss from `O(theta^4)` to `O(theta^2)`
+-   Energy reward weight: the current experiment uses `2.0 * energy_reward`
+-   Velocity penalty: apply `0.2 * omega^2` globally
+-   Control penalties: `ctrl^2` and `(ctrl - prev_ctrl)^2` reduce aggressive actuation and control chatter
+
+The physically normalized coefficient obtained from `I / (2*m*g*l)` is approximately `0.02559`; the Stage K2 value `0.5` is an empirical reward-shaping coefficient and must not be interpreted as the physical normalization. Stage I used the fourth power of upright to sharpen the angular target. Stage K2 additionally replaced Gaussian energy tolerance with linear tolerance. A Gaussian has zero slope at its center; composed with `E-E*=O(theta^2)` near upright, it produces an `O(theta^4)` reward loss. Linear tolerance retains an `O(theta^2)` loss. With seed 42, 64 environments, and 5,000 training steps, all nine checkpoints from step 1,000 through the final checkpoint reached 100% success. The final checkpoint had a 1.26-degree P95 angle and a 2.58-second mean capture time. Multiple-seed validation is still required.
 
 ---
 
@@ -69,13 +75,13 @@ uv run scripts/view.py --env pendulum
 
 ```bash
 # Train with default parameters
-uv run scripts/train.py --env pendulum
+uv run scripts/train.py --env pendulum --train-backend torch
 
 # Customize parallel environments
-uv run scripts/train.py --env pendulum --num-envs 1024
+uv run scripts/train.py --env pendulum --train-backend torch --num-envs 1024
 
 # Enable rendering during training
-uv run scripts/train.py --env pendulum --render
+uv run scripts/train.py --env pendulum --train-backend torch --render
 ```
 
 ### 3. View Training Progress
