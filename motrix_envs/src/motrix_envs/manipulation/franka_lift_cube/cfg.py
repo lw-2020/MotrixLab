@@ -51,6 +51,10 @@ class ControlConfig:
     actuators = ["actuator1", "actuator2", "actuator3", "actuator4", "actuator5", "actuator6", "actuator7", "actuator8"]
     min_pos = [-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -np.pi / 2, 0]
     max_pos = [2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, np.pi / 2, 0.04]
+    # Policy actions are normalized.  A 1-radian position jump per control step
+    # makes the arm hit its limits before PPO can discover grasping.
+    arm_action_scale: float = 0.05
+    gripper_open_pos: float = 0.04
 
 
 @dataclass
@@ -71,7 +75,9 @@ class Asset:
 class FrankaLiftCubeEnvCfg(EnvCfg):
     render_spacing: float = 2.0
     model_file: str = model_file
-    max_episode_seconds: float = 2.5
+    # A grasp needs approach, close, and lift phases.  2.5 s is too short for
+    # the position controller to complete all three reliably.
+    max_episode_seconds: float = 5.0
     sim_dt: float = 0.01
     move_speed: float = 1.0
     ctrl_dt: float = 0.01

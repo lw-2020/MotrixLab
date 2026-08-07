@@ -22,12 +22,6 @@ from motrix_envs.np.env import NpEnv, NpEnvState
 
 from .cfg import FrankaLiftCubeEnvCfg
 
-# Decay parameters (constants, can be defined during class initialization)
-START_EPSILON = 1.0  # Initial value
-MIN_EPSILON = 0.05  # Minimum value (typically 0.01 or 0.05)
-# Assume we want to complete decay in half of total steps (12000 steps)
-END_STEP = 12000
-
 
 @registry.env("franka-lift-cube", "np")
 class FrankaLiftCubeEnv(NpEnv):
@@ -39,7 +33,7 @@ class FrankaLiftCubeEnv(NpEnv):
 
         self._action_dim = 8
         self._obs_dim = 36  # 9 + 9 + 3 + 7 + 8
-        self._action_space = gym.spaces.Box(-np.inf, np.inf, (self._action_dim,), dtype=np.float32)
+        self._action_space = gym.spaces.Box(-1.0, 1.0, (self._action_dim,), dtype=np.float32)
         self._observation_space = gym.spaces.Box(-np.inf, np.inf, (self._obs_dim,), dtype=np.float32)
 
         self._num_dof_pos = 9  # self._model.num_dof_pos # 9
@@ -51,11 +45,11 @@ class FrankaLiftCubeEnv(NpEnv):
         self._body = self._model.get_body("link0")
 
         self.hand = self._model.get_site("gripper")
+        self._left_finger_pad = self._model.get_geom("left_finger_pad")
+        self._right_finger_pad = self._model.get_geom("right_finger_pad")
 
         self.joint_pos_min_limit = self._cfg.control_config.min_pos
         self.joint_pos_max_limit = self._cfg.control_config.max_pos
-
-        self.epsilon = START_EPSILON
 
         self._state_for_render = None
 
@@ -70,25 +64,25 @@ class FrankaLiftCubeEnv(NpEnv):
         return self._action_space
 
     def apply_action(self, actions: np.ndarray, state: NpEnvState):
+        assert actions.shape == (state.data.shape[0], self._action_dim), actions.shape
+        assert np.isfinite(actions).all(), "actions must be finite"
+
+        # Keep the policy interface normalized.  Without this scale an initial
+        # PPO action can change every arm joint by roughly one radian per step.
+        actions = np.clip(actions, -1.0, 1.0)
         state.info["last_actions"] = state.info["current_actions"]
         state.info["current_actions"] = actions
 
-        # no gripper
         old_joint_pos = self.get_dof_pos(state.data)[:, : self._action_dim - 1]
-        new_joint_pos = actions[:, : self._action_dim - 1] + old_joint_pos  # action as offset
+        new_joint_pos = actions[:, : self._action_dim - 1] * self._cfg.control_config.arm_action_scale + old_joint_pos
 
-        # with gripper
-        # 1. Map to probability p (using Sigmoid)
-        probabilities = 1 / (1 + np.exp(-actions[:, -1]))
-        # 2. Bernoulli sampling - probability always has chance to sample different results
-        # np.random.uniform(0, 1, size) generates a random number r ~ U(0, 1) for each environment
-        # If r < p, result is 1 (success/grasp), otherwise 0 (failure/release)
-        sampled_gripper_action = np.where(probabilities > np.random.rand(*probabilities.shape), 0, 0.04)[
-            :, None
-        ]  # Close 0, Open 0.04
-        state.info["current_gripper_action"] = sampled_gripper_action.squeeze(axis=-1)
+        # Positive final action closes the gripper.  This must be deterministic:
+        # the former Bernoulli sample could open a well-grasped cube on any step.
+        gripper_open_pos = self._cfg.control_config.gripper_open_pos
+        gripper_target = 0.5 * gripper_open_pos * (1.0 - actions[:, -1])
+        state.info["current_gripper_action"] = gripper_target.astype(np.float32)
 
-        new_pos = np.concatenate([new_joint_pos, sampled_gripper_action], axis=-1)
+        new_pos = np.concatenate([new_joint_pos, gripper_target[:, None]], axis=-1)
 
         # step action
         cliped_new_pos = np.clip(
@@ -122,25 +116,34 @@ class FrankaLiftCubeEnv(NpEnv):
         num_reset = data.shape[0]
 
         # Robot arm initial joint angle noise
-        noise_pos = np.random.uniform(
+        noise_pos = np.zeros((num_reset, self._num_dof_pos), dtype=np.float32)
+        noise_pos[:, :7] = np.random.uniform(
             -self._cfg.init_state.joint_pos_reset_noise_scale,
             self._cfg.init_state.joint_pos_reset_noise_scale,
-            self._num_dof_pos,
+            (num_reset, 7),
         )
         robot_dof_pos = self._init_dof_pos + noise_pos
+        robot_dof_pos[:, :7] = np.clip(
+            robot_dof_pos[:, :7], self.joint_pos_min_limit[:7], self.joint_pos_max_limit[:7]
+        )
 
         # Domain randomization for cube position
         # x -0.1, 0.1
         # y -0.25, 0.25
         x_low, x_high = -0.1, 0.1
         y_low, y_high = -0.25, 0.25
-        pos_x = np.random.uniform(x_low, x_high)
-        pos_y = np.random.uniform(y_low, y_high)
-
-        scene_dof_pos = np.concatenate(
-            [robot_dof_pos, np.array([pos_x, pos_y, 0.05, 1, 0, 0, 0], dtype=np.float32)]
-        )  # Added cube
-        scene_dof_pos = np.tile(scene_dof_pos, (num_reset, 1))
+        pos_x = np.random.uniform(x_low, x_high, num_reset)
+        pos_y = np.random.uniform(y_low, y_high, num_reset)
+        cube_dof_pos = np.column_stack(
+            [
+                pos_x,
+                pos_y,
+                np.full(num_reset, 0.021),
+                np.ones(num_reset),
+                np.zeros((num_reset, 3)),
+            ]
+        ).astype(np.float32)
+        scene_dof_pos = np.concatenate([robot_dof_pos, cube_dof_pos], axis=-1)
 
         scene_dof_vel = np.concatenate([self._init_dof_vel, np.zeros(6, dtype=np.float32)])
         scene_dof_vel = np.tile(scene_dof_vel, (num_reset, 1))
@@ -153,6 +156,10 @@ class FrankaLiftCubeEnv(NpEnv):
 
         commands = self._generated_commands(num_reset)
         cube_pos = self._cube.get_pose(data)[:, :3]
+        left_pad_pos = self._left_finger_pad.get_pose(data)[:, :3]
+        right_pad_pos = self._right_finger_pad.get_pose(data)[:, :3]
+        pinch_center = 0.5 * (left_pad_pos + right_pad_pos)
+        initial_pinch_distance = np.linalg.norm(cube_pos - pinch_center, axis=-1)
         command_cube_max_length = np.maximum(
             np.linalg.norm(cube_pos - commands, axis=-1),
             np.finfo(np.float32).eps,
@@ -164,7 +171,12 @@ class FrankaLiftCubeEnv(NpEnv):
             "commands": commands,
             "command_cube_max_length": command_cube_max_length.astype(np.float32),
             "initial_cube_height": cube_pos[:, 2].astype(np.float32),
-            "current_gripper_action": np.zeros(num_reset, dtype=np.float32),  # 1D
+            "prev_pinch_distance": initial_pinch_distance.astype(np.float32),
+            "prev_lift_height": np.zeros(num_reset, dtype=np.float32),
+            "prev_goal_distance": command_cube_max_length.astype(np.float32),
+            "current_gripper_action": np.full(
+                num_reset, self._cfg.control_config.gripper_open_pos, dtype=np.float32
+            ),
             "Reward": {},
             "metrics": {},
         }
@@ -207,80 +219,84 @@ class FrankaLiftCubeEnv(NpEnv):
         return truncated
 
     def _compute_reward(self, state: NpEnvState, truncated: np.ndarray):
-        hand_pose = self.hand.get_pose(state.data)
-        hand_pos = hand_pose[:, :3]
         cube_pos = self._cube.get_pose(state.data)[:, :3]
-
-        # reach reward
-        hand_cube_distance = np.linalg.norm(cube_pos - hand_pos, axis=-1)
-
-        std = 0.1
-        reach_reward = 1 - np.tanh(hand_cube_distance / std)
-
-        # Lift height is relative to the reset pose. The previous absolute-height
-        # check classified a cube resting at z=0.05 m as already lifted.
-        lift_height = cube_pos[:, 2] - state.info["initial_cube_height"]
-        minimal_height = 0.04
-        lifted = lift_height > minimal_height
-
-        # Target-position rewards
         object_command_dist = np.linalg.norm(cube_pos - state.info["commands"], axis=-1)
-        grasped = hand_cube_distance < 0.02
-        command_remaining_ratio = object_command_dist / state.info["command_cube_max_length"]
-        command_progress_reward = (1 - np.tanh(command_remaining_ratio / 0.4)) * lifted
-        command_tracking_reward = (1 - np.tanh(object_command_dist / 0.3)) * lifted * grasped
-        command_reaching_reward = (
-            (1 - np.tanh(object_command_dist / 0.05)) * (object_command_dist < 0.2) * grasped
-        )
 
-        # action_diff_sq: Sum of squares of action changes
+        # The cube must enter the volume between the two fingers; TCP distance
+        # alone also rewards poses above or beside the object.
+        gripper_open_pos = self._cfg.control_config.gripper_open_pos
+        finger_pos = self.get_dof_pos(state.data)[:, 7]
+        close_amount = np.clip(1.0 - finger_pos / gripper_open_pos, 0.0, 1.0)
+        left_pad_pos = self._left_finger_pad.get_pose(state.data)[:, :3]
+        right_pad_pos = self._right_finger_pad.get_pose(state.data)[:, :3]
+        pinch_center = 0.5 * (left_pad_pos + right_pad_pos)
+        pinch_distance = np.linalg.norm(cube_pos - pinch_center, axis=-1)
+        # The initial TCP-to-cube distance is roughly 0.3 m, so this must be
+        # broader than the final pinch-alignment tolerance to be learnable.
+        pinch_proximity = 1.0 - np.tanh(pinch_distance / 0.20)
+        pinch_alignment = 1.0 - np.tanh(pinch_distance / 0.025)
+        grasp_quality = close_amount * pinch_alignment
+
+        # Measure height relative to the actual reset pose.  The MJCF cube has
+        # a local offset, so a fixed world-height reference is incorrect.
+        lift_height = np.clip(cube_pos[:, 2] - state.info["initial_cube_height"], 0.0, 0.18)
+        lift_progress = lift_height / 0.18
+        lifted = lift_height > 0.04
+        stable_hold = grasp_quality > 0.40
+
+        # Progress terms break the "hover next to the cube" local optimum.
+        # They are clipped, bounded, and therefore cannot dominate the task.
+        prev_pinch_distance = state.info.get("prev_pinch_distance", pinch_distance)
+        prev_lift_height = state.info.get("prev_lift_height", np.zeros_like(lift_height))
+        prev_goal_distance = state.info.get("prev_goal_distance", object_command_dist)
+        approach_progress = np.clip((prev_pinch_distance - pinch_distance) / 0.03, -1.0, 1.0)
+        lift_progress_delta = np.clip((lift_height - prev_lift_height) / 0.02, -1.0, 1.0)
+        goal_progress = np.clip((prev_goal_distance - object_command_dist) / 0.03, -1.0, 1.0)
+
+        goal_proximity = 1.0 - np.tanh(object_command_dist / 0.10)
+        transport_progress = np.clip(
+            1.0 - object_command_dist / state.info["command_cube_max_length"], 0.0, 1.0
+        )
+        success = (object_command_dist < 0.05) & (lift_height > 0.10) & stable_hold
+
         action_diff_sq = np.sum(np.square(state.info["current_actions"] - state.info["last_actions"]), axis=-1)
-        # joint_vel_sq: Sum of squares of joint velocities
         joint_vel_sq = np.sum(np.square(self.get_dof_vel(state.data)[:, : self._num_dof_vel]), axis=1)
-        joint_dof_sq = np.sum(
-            np.square(self.get_dof_pos(state.data)[:, : self._num_dof_pos] - self.default_joint_pos),
-            axis=1,
-        )
-        target_reached = object_command_dist < 0.04
-        end_still_reward = (1 - np.tanh(joint_vel_sq / 0.4)) * target_reached * grasped
-
-        # Reward weights from the week-5 progress-based shaping design.
-        reach_weight = 1.0
-        lifted_weight = 10.0
-        command_progress_weight = 100.0
-        command_tracking_weight = 20.0
-        command_reaching_weight = 220.0
-        end_still_weight = 50.0
-        joint_dof_penalty_weight = 1e-2
-
-        if self.count < 10000:
-            action_penalty_weight = 1e-4
-            joint_vel_penalty_weight = 1e-4
-        else:
-            action_penalty_weight = 1e-1
-            joint_vel_penalty_weight = 1e-1
 
         reward_terms = {
-            "reach": reach_weight * reach_reward,
-            "lifted": lifted_weight * lifted * (hand_cube_distance < 0.05),
-            "command_progress": command_progress_weight * command_progress_reward,
-            "command_tracking": command_tracking_weight * command_tracking_reward,
-            "command_reaching": command_reaching_weight * command_reaching_reward,
-            "end_still": end_still_weight * end_still_reward,
-            "action_penalty": -action_penalty_weight * action_diff_sq,
-            "joint_velocity_penalty": -joint_vel_penalty_weight * joint_vel_sq,
-            "joint_position_penalty": -joint_dof_penalty_weight * joint_dof_sq,
+            # Reach with an open hand, then close only once the cube is inside
+            # the pinch region.  This avoids rewarding premature closure.
+            "approach": 0.75 * pinch_proximity * (1.0 - close_amount),
+            "approach_progress": 0.50 * approach_progress * (1.0 - close_amount),
+            "grasp": 2.50 * grasp_quality,
+            # A small ungated lift term permits discovery by contact; the bulk
+            # of the height reward requires an aligned, closed gripper.
+            "lift": 8.00 * lift_progress * (0.20 + 0.80 * grasp_quality),
+            "lift_progress": 1.50 * lift_progress_delta * (0.20 + 0.80 * grasp_quality),
+            "transport": 4.00 * transport_progress * lifted * stable_hold,
+            "goal_progress": 1.00 * goal_progress * lifted * stable_hold,
+            "goal_proximity": 2.00 * goal_proximity * lifted * stable_hold,
+            "success": 12.0 * success.astype(np.float32),
+            "action_penalty": -1e-3 * action_diff_sq,
+            "joint_velocity_penalty": -1e-4 * joint_vel_sq,
+            "truncation_penalty": -2.0 * truncated,
         }
         reward = np.sum(np.stack(list(reward_terms.values()), axis=0), axis=0).astype(np.float32)
 
         state.info["Reward"] = {**reward_terms, "total": reward}
         state.info["metrics"] = {
-            "hand_cube_distance_m": hand_cube_distance,
+            "pinch_distance_m": pinch_distance,
             "cube_target_distance_m": object_command_dist,
             "cube_lift_height_m": lift_height,
             "lifted_fraction": lifted.astype(np.float32),
-            "target_success_fraction": (target_reached & grasped & lifted).astype(np.float32),
+            "pinch_alignment": pinch_alignment,
+            "grasp_quality": grasp_quality,
+            "transport_progress": transport_progress,
+            "target_success_fraction": success.astype(np.float32),
         }
+
+        state.info["prev_pinch_distance"] = pinch_distance.astype(np.float32)
+        state.info["prev_lift_height"] = lift_height.astype(np.float32)
+        state.info["prev_goal_distance"] = object_command_dist.astype(np.float32)
 
         return reward
 
